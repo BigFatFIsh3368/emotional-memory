@@ -1,0 +1,1635 @@
+/**
+ * emotional-memory — SQLite-backed long-term memory with emotional weighting.
+ *
+ * A Cordis Host plugin: `apply(ctx, config)` opens the database, registers the
+ * three model-facing tools (`store_memory`, `recall_memories`, `rate_memory`),
+ * and registers the `/emotional-memory` slash command that enables the plugin
+ * for one session.
+ *
+ * Per-session opt-in (extra requirement): every session is OFF by default. The
+ * tools are registered with the Host's step-time activation condition
+ * (`when`), and that condition consults `session_flags`; `/emotional-memory on`
+ * flips the row for the calling session only. Nothing is enabled globally.
+ *
+ * Formula comments name the specification section they implement.
+ */
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+const DEFAULT_INTRO = '你好，我是大肥鱼。初次见面，很高兴认识你。这是我们第一次聊天，我还不知道该怎么称呼你，如果愿意的话，想聊点什么都可以~';
+const DEFAULTS = {
+    timeConstantDays: 30,
+    w: 1,
+    beta: 3,
+    topKDefault: 5,
+    importanceFloor: 0.05,
+    importanceCeiling: 1,
+    regressionStrength: 0.01,
+    feedbackDelta: 0.05,
+    intrudeBaseProb: 0.2,
+    intrudeCooldownHours: 24,
+    maxStoresPerTurn: 3,
+    trivialFilter: true,
+    minMemoryChars: 4,
+    nearDuplicate: true,
+    nearDuplicateThreshold: 0.85,
+    assistantName: '大肥鱼',
+    introStyle: 'custom',
+    introText: DEFAULT_INTRO,
+    askUserName: 'optional',
+    allowAssistantRename: true,
+};
+/** Directory that holds this plugin's data, under the DSH home. */
+export function defaultDataDirectory() {
+    const home = process.env['DSH_HOME'] ?? join(homedir(), '.dsh');
+    return join(home, 'emotional-memory');
+}
+function fail(message) {
+    throw new TypeError(`emotional-memory config: ${message}`);
+}
+function readNumber(raw, key, fallback, options = {}) {
+    const value = raw[key];
+    if (value === undefined || value === null)
+        return fallback;
+    if (typeof value !== 'number' || !Number.isFinite(value))
+        fail(`${key} must be a finite number`);
+    if (options.integer === true && !Number.isSafeInteger(value))
+        fail(`${key} must be an integer`);
+    if (options.min !== undefined) {
+        if (options.exclusiveMin === true ? value <= options.min : value < options.min) {
+            fail(`${key} must be ${options.exclusiveMin === true ? 'greater than' : 'at least'} ${options.min}`);
+        }
+    }
+    if (options.max !== undefined && value > options.max)
+        fail(`${key} must be at most ${options.max}`);
+    return value;
+}
+function readDbPath(raw) {
+    const value = raw['db_path'];
+    const fallback = join(defaultDataDirectory(), 'emotional-memory.db');
+    if (value === undefined || value === null)
+        return fallback;
+    if (typeof value !== 'string' || value.trim() === '')
+        fail('db_path must be a non-empty string');
+    return isAbsolute(value) ? value : resolve(defaultDataDirectory(), value);
+}
+function readEnum(raw, key, fallback, allowed) {
+    const value = raw[key];
+    if (value === undefined || value === null)
+        return fallback;
+    if (typeof value !== 'string' || !allowed.includes(value)) {
+        fail(`${key} must be one of ${allowed.map(entry => JSON.stringify(entry)).join(', ')}`);
+    }
+    return value;
+}
+function readBoolean(raw, key, fallback) {
+    const value = raw[key];
+    if (value === undefined || value === null)
+        return fallback;
+    if (typeof value !== 'boolean')
+        fail(`${key} must be a boolean`);
+    return value;
+}
+function readOptionalText(raw, key, maxLength) {
+    const value = raw[key];
+    if (value === undefined || value === null)
+        return undefined;
+    if (typeof value !== 'string')
+        fail(`${key} must be a string`);
+    const text = value.trim();
+    if (text === '')
+        return undefined;
+    if (text.length > maxLength)
+        fail(`${key} must be at most ${maxLength} characters`);
+    return text;
+}
+function readAssistantName(raw) {
+    const value = raw['assistant_name'];
+    if (value === undefined || value === null)
+        return DEFAULTS.assistantName;
+    if (typeof value !== 'string')
+        fail('assistant_name must be a string');
+    const name = value.trim();
+    if (name === '')
+        fail('assistant_name must not be empty');
+    if (name.length > 24)
+        fail('assistant_name must be at most 24 characters');
+    // eslint-disable-next-line no-control-regex
+    if (/[\u0000-\u001f\u007f]/.test(name))
+        fail('assistant_name must not contain control characters');
+    return name;
+}
+/**
+ * Validate raw configuration, applying spec defaults.
+ *
+ * Unknown keys are ignored (they are often left by a different plugin version),
+ * but every known key is range-checked.
+ */
+export function resolveConfig(raw) {
+    if (raw === undefined || raw === null)
+        raw = {};
+    if (typeof raw !== 'object' || Array.isArray(raw))
+        fail('configuration must be an object');
+    const row = raw;
+    const importanceFloor = readNumber(row, 'importance_floor', DEFAULTS.importanceFloor, { min: 0, max: 1 });
+    const importanceCeiling = readNumber(row, 'importance_ceiling', DEFAULTS.importanceCeiling, { min: 0, max: 1 });
+    if (!(importanceFloor < importanceCeiling))
+        fail('importance_floor must be lower than importance_ceiling');
+    const introStyle = readEnum(row, 'intro_style', DEFAULTS.introStyle, ['polite', 'warm', 'concise', 'playful', 'custom']);
+    const introText = readOptionalText(row, 'intro_text', 4000) ?? DEFAULTS.introText;
+    return {
+        dbPath: readDbPath(row),
+        timeConstantDays: readNumber(row, 'time_constant_days', DEFAULTS.timeConstantDays, { min: 0, exclusiveMin: true }),
+        w: readNumber(row, 'w', DEFAULTS.w, { min: 0 }),
+        beta: readNumber(row, 'beta', DEFAULTS.beta, { min: 0, exclusiveMin: true }),
+        topKDefault: readNumber(row, 'top_k_default', DEFAULTS.topKDefault, { min: 1, max: 100, integer: true }),
+        importanceFloor,
+        importanceCeiling,
+        regressionStrength: readNumber(row, 'regression_strength', DEFAULTS.regressionStrength, { min: 0, max: 1 }),
+        feedbackDelta: readNumber(row, 'feedback_delta', DEFAULTS.feedbackDelta, { min: 0, max: 1 }),
+        intrudeBaseProb: readNumber(row, 'intrude_base_prob', DEFAULTS.intrudeBaseProb, { min: 0, max: 1 }),
+        intrudeCooldownHours: readNumber(row, 'intrude_cooldown_hours', DEFAULTS.intrudeCooldownHours, { min: 0 }),
+        maxStoresPerTurn: readNumber(row, 'max_stores_per_turn', DEFAULTS.maxStoresPerTurn, { min: 1, max: 20, integer: true }),
+        trivialFilter: readBoolean(row, 'trivial_filter', DEFAULTS.trivialFilter),
+        minMemoryChars: readNumber(row, 'min_memory_chars', DEFAULTS.minMemoryChars, { min: 1, max: 50, integer: true }),
+        nearDuplicate: readBoolean(row, 'near_duplicate', DEFAULTS.nearDuplicate),
+        nearDuplicateThreshold: readNumber(row, 'near_duplicate_threshold', DEFAULTS.nearDuplicateThreshold, { min: 0.5, max: 1 }),
+        assistantName: readAssistantName(row),
+        introStyle,
+        introText,
+        askUserName: readEnum(row, 'ask_user_name', DEFAULTS.askUserName, ['optional', 'never']),
+        allowAssistantRename: readBoolean(row, 'allow_assistant_rename', DEFAULTS.allowAssistantRename),
+    };
+}
+/* ───────────────────────── hash.ts ───────────────────────── */
+/** Content integrity helper: SHA-256 over the exact stored UTF-8 text. */
+/**
+ * Hash one memory body.
+ *
+ * Spec §完整性校验: store the SHA-256 of `content` at write time and compare it
+ * on every recall; a mismatch means the row was altered outside the plugin and
+ * must not be injected into model context.
+ */
+export function sha256Hex(content) {
+    return createHash('sha256').update(content, 'utf8').digest('hex');
+}
+/* ───────────────────── storage decision helpers (P1) ───────────────────── */
+/** Exact normalized forms that carry no lasting personal information. */
+const TRIVIAL_MEMORY_TEXTS = new Set([
+    '你好', '您好', '你好呀', '您好呀', '嗨', '哈喽', 'hello', 'hi', 'hey',
+    '在吗', '在不在', '早上好', '早安', '中午好', '下午好', '晚上好', '晚安',
+    '谢谢', '谢谢你', '谢谢啦', '感谢', '非常感谢', 'thanks', 'thankyou', 'thx',
+    '好的', '好', '嗯', '哦', '噢', '哈哈', '哈哈哈', '拜拜', '再见', '早',
+]);
+/** Normalize memory text for duplicate comparison: letters, digits, and CJK only. */
+export function normalizeMemoryText(content) {
+    return content.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+}
+function charBigrams(text) {
+    const chars = [...text];
+    const grams = new Set();
+    if (chars.length < 2) {
+        if (chars.length === 1)
+            grams.add(chars[0]);
+        return grams;
+    }
+    for (let index = 0; index <= chars.length - 2; index += 1) {
+        grams.add(`${chars[index]}${chars[index + 1]}`);
+    }
+    return grams;
+}
+/**
+ * P1 near-duplicate score in [0, 1].
+ *
+ * Uses character bigrams (works for Chinese and English without tokenization)
+ * and takes the larger of Jaccard similarity and how much of the NEW content is
+ * already covered by the existing memory. The asymmetric containment means a
+ * shorter new memory that adds nothing is rejected, while a longer new memory
+ * that extends an existing one is kept.
+ */
+export function nearDuplicateScore(candidate, existing) {
+    const next = normalizeMemoryText(candidate);
+    const previous = normalizeMemoryText(existing);
+    if (next === '' || previous === '')
+        return 0;
+    if (next === previous)
+        return 1;
+    const nextGrams = charBigrams(next);
+    const previousGrams = charBigrams(previous);
+    let intersection = 0;
+    for (const gram of nextGrams) {
+        if (previousGrams.has(gram))
+            intersection += 1;
+    }
+    const union = nextGrams.size + previousGrams.size - intersection;
+    const jaccard = union === 0 ? 0 : intersection / union;
+    const containment = nextGrams.size === 0 ? 0 : intersection / nextGrams.size;
+    return Math.max(jaccard, containment);
+}
+/** P1 trivial-content filter; returns a reason, or undefined when worth storing. */
+export function trivialMemoryReason(content, minChars) {
+    const normalized = normalizeMemoryText(content);
+    const length = [...normalized].length;
+    if (length < minChars)
+        return `content is shorter than ${minChars} characters`;
+    if (TRIVIAL_MEMORY_TEXTS.has(normalized))
+        return 'greeting, thanks, or acknowledgement';
+    if (/^(哈|呵|嘿|嘻|h)+$/u.test(normalized))
+        return 'laughter only';
+    const transient = /(现在|今天|今晚|明天).{0,8}(几点|几号|日期|星期几|周几|时间|天气)|weather|what\s*time|what'?s the date/iu;
+    if (transient.test(normalized) && !/(我|我们|咱们|咱|我的)/u.test(normalized) && length <= 16) {
+        return 'transient time or weather question';
+    }
+    return undefined;
+}
+const MS_PER_DAY = 86_400_000;
+/** Clamp a number into `[0, 1]`. */
+export function clamp01(value) {
+    if (!Number.isFinite(value))
+        return 0;
+    if (value < 0)
+        return 0;
+    if (value > 1)
+        return 1;
+    return value;
+}
+/**
+ * Spec §检索公式 · 匹配度
+ *
+ * `match = 1 - (|val_q - val_m| + |aro_q - aro_m|) / 2`
+ *
+ * The formula is applied literally. Because valence spans 2 and arousal spans 1,
+ * the raw value can fall to -0.5 for a maximally opposite memory; it is NOT
+ * clamped, so an opposite memory keeps a negative contribution instead of being
+ * tied with a neutral one.
+ */
+export function match(query, memory) {
+    return 1 - (Math.abs(query.valence - memory.valence) + Math.abs(query.arousal - memory.arousal)) / 2;
+}
+/**
+ * Spec §检索公式 · 近因
+ *
+ * `recency = exp(-t / 30)`, where `t` is the age in days and 30 is
+ * `time_constant_days` (configurable). Future timestamps are treated as age 0.
+ */
+export function recency(createdAt, now, timeConstantDays) {
+    const ageDays = Math.max(0, now - createdAt) / MS_PER_DAY;
+    return Math.exp(-ageDays / timeConstantDays);
+}
+/**
+ * Spec §检索公式 · 有效冲击力
+ *
+ * `effImp = max(importance, 0.05)`; the floor is `importance_floor`.
+ */
+export function effectiveImportance(importance, floor) {
+    return Math.max(importance, floor);
+}
+/**
+ * Spec §检索公式 · 软最大
+ *
+ * `softmax_beta(a, b) = (1/beta) * ln(exp(beta*a) + exp(beta*b))`
+ *
+ * Implemented with the log-sum-exp shift so large `beta`/importance values
+ * cannot overflow: factor out `exp(beta * max(a, b))`, then add the max back.
+ * This is mathematically identical to the spec formula.
+ */
+export function softmaxBeta(a, b, beta) {
+    const max = Math.max(a, b);
+    return max + Math.log(Math.exp(beta * (a - max)) + Math.exp(beta * (b - max))) / beta;
+}
+/**
+ * Spec §检索公式 · 门控
+ *
+ * `suppression = 0.5 * |val_q| * (val_q < 0 ? 1 : 0) + 0.5 * aiNegLoad`
+ *
+ * `aiNegLoad` is the shared negative-memory load of the recent five recall
+ * rounds, computed by the caller from the rolling window.
+ */
+export function suppression(query, aiNegLoad) {
+    const negativeQuery = query.valence < 0 ? 1 : 0;
+    return 0.5 * Math.abs(query.valence) * negativeQuery + 0.5 * clamp01(aiNegLoad);
+}
+/**
+ * Spec §检索公式 · 门控
+ *
+ * `channel = "intrude"` receives hard suppression (`1 - suppression`);
+ * `channel = "cue"` receives soft down-weighting (`1 - 0.3 * suppression`).
+ */
+export function gateForChannel(channel, value) {
+    return channel === 'intrude' ? clamp01(1 - value) : clamp01(1 - 0.3 * value);
+}
+/**
+ * Spec §检索公式 · 主动侵入采样
+ *
+ * `P(intrude) = 0.2 * gate`, with `0.2` configurable via `intrude_base_prob`.
+ */
+export function intrusionProbability(baseProbability, gate) {
+    return clamp01(baseProbability * gate);
+}
+/**
+ * Spec §检索公式
+ *
+ * `score = match * softmax_beta(recency, w * effImp) * gate`
+ *
+ * `aiNegLoad` is passed in so the caller computes it once per round from the
+ * rolling window rather than per candidate.
+ */
+export function scoreCandidate(query, memory, config, channel, aiNegLoad, now) {
+    const matchScore = match(query, memory);
+    const recencyScore = recency(memory.createdAt, now, config.timeConstantDays);
+    const effImp = effectiveImportance(memory.importance, config.importanceFloor);
+    const softmax = softmaxBeta(recencyScore, config.w * effImp, config.beta);
+    const suppressionScore = suppression(query, aiNegLoad);
+    const gate = gateForChannel(channel, suppressionScore);
+    return {
+        match: matchScore,
+        recency: recencyScore,
+        effectiveImportance: effImp,
+        softmax,
+        suppression: suppressionScore,
+        gate,
+        score: matchScore * softmax * gate,
+    };
+}
+/**
+ * Spec §检索公式 · 主动侵入采样
+ *
+ * "采样池按 score 加权": pick one candidate with probability proportional to its
+ * (non-negative) score. Non-positive scores carry no weight; if every candidate
+ * in the pool has a non-positive score the choice falls back to uniform, so a
+ * pool of disliked memories can still surface one.
+ */
+export function weightedPick(pool, random) {
+    if (pool.length === 0)
+        return undefined;
+    let total = 0;
+    for (const item of pool) {
+        if (Number.isFinite(item.weight) && item.weight > 0)
+            total += item.weight;
+    }
+    if (total <= 0) {
+        const index = Math.min(pool.length - 1, Math.floor(random() * pool.length));
+        return pool[index]?.value;
+    }
+    let threshold = random() * total;
+    for (const item of pool) {
+        if (!Number.isFinite(item.weight) || item.weight <= 0)
+            continue;
+        threshold -= item.weight;
+        if (threshold <= 0)
+            return item.value;
+    }
+    return pool[pool.length - 1]?.value;
+}
+/** The four sign combinations reported in the periodic diagnostic. */
+export const FEEDBACK_QUADRANTS = [
+    [-1, -1],
+    [-1, 1],
+    [1, -1],
+    [1, 1],
+];
+/**
+ * Spec §反馈回写公式 · 第一步：算增量
+ *
+ * `delta = -0.05` when felt = -1 AND useful = -1;
+ * `delta = +0.05` when felt = +1 AND useful = +1;
+ * `delta = 0` for every other combination.
+ *
+ * In particular felt = -1 / useful = +1 stays at 0: an unpleasant memory that
+ * was useful must not lose importance.
+ */
+export function feedbackDelta(felt, useful, magnitude) {
+    if (felt === -1 && useful === -1)
+        return -magnitude;
+    if (felt === 1 && useful === 1)
+        return magnitude;
+    return 0;
+}
+/**
+ * Spec §反馈回写公式 · 第二步：回归 + 第三步：clamp
+ *
+ * `importance_new = (importance_old + delta) * (1 - regression_strength)
+ *  + importance_initial * regression_strength`
+ * then `importance_new = clamp(importance_new, 0.05, 1.0)`.
+ *
+ * `regression_strength` defaults to 0.01, i.e. the spec's `* 0.99` / `* 0.01`
+ * pair. The clamp bounds are configurable through `importance_floor` and
+ * `importance_ceiling`.
+ */
+export function regressImportance(input) {
+    const anchored = (input.importance + input.delta) * (1 - input.regressionStrength)
+        + input.importanceInitial * input.regressionStrength;
+    return Math.min(input.ceiling, Math.max(input.floor, anchored));
+}
+/**
+ * Spec §反馈回写公式 · 第四步
+ *
+ * Turn `feedback_stats` rows into the four-cell diagnostic (felt/useful sign
+ * pairs only). `share` divides by all recorded feedback entries, including
+ * zero-valued pairs that this list omits, so the four shares need not sum to 1.
+ */
+export function summarizeQuadrants(stats) {
+    let total = 0;
+    for (const row of stats)
+        total += row.count;
+    return FEEDBACK_QUADRANTS.map(([felt, useful]) => {
+        const row = stats.find(entry => entry.felt === felt && entry.useful === useful);
+        const count = row?.count ?? 0;
+        return { felt, useful, count, share: total === 0 ? 0 : count / total };
+    });
+}
+/**
+ * Human-only relationship approval (后天好感度).
+ *
+ * A_raw = (p + 1) / (p + n + 2) is the Beta(1,1) posterior mean. Because clicks
+ * are sparse, it is shrunk toward 0.5 by c = m / (m + 5); one click moves the
+ * used value only slightly, ten consistent clicks move it substantially.
+ */
+export function approvalFromCounts(positive, negative, shrink = 5) {
+    const p = Math.max(0, Math.trunc(positive));
+    const n = Math.max(0, Math.trunc(negative));
+    const samples = p + n;
+    const raw = (p + 1) / (samples + 2);
+    const confidence = samples === 0 ? 0 : samples / (samples + shrink);
+    const used = 0.5 + (raw - 0.5) * confidence;
+    return { positive: p, negative: n, samples, raw, used };
+}
+function asString(value) {
+    return typeof value === 'string' ? value : String(value ?? '');
+}
+function asNumber(value) {
+    return typeof value === 'number' ? value : Number(value ?? 0);
+}
+function asNullableNumber(value) {
+    return value === null || value === undefined ? null : asNumber(value);
+}
+function toMemoryRecord(row) {
+    return {
+        id: asString(row['id']),
+        content: asString(row['content']),
+        contentHash: asString(row['content_hash']),
+        valence: asNumber(row['valence']),
+        arousal: asNumber(row['arousal']),
+        importance: asNumber(row['importance']),
+        importanceInitial: asNumber(row['importance_initial']),
+        createdAt: asNumber(row['created_at']),
+        lastRecalledAt: asNullableNumber(row['last_recalled_at']),
+        recallCount: asNumber(row['recall_count']),
+        lastIntrudedAt: asNullableNumber(row['last_intruded_at']),
+    };
+}
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS memories (
+  id TEXT PRIMARY KEY,
+  content TEXT NOT NULL,
+  content_hash TEXT NOT NULL,
+  valence REAL NOT NULL,
+  arousal REAL NOT NULL,
+  importance REAL NOT NULL,
+  importance_initial REAL NOT NULL,
+  created_at INTEGER NOT NULL,
+  last_recalled_at INTEGER,
+  recall_count INTEGER NOT NULL DEFAULT 0,
+  last_intruded_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_memories_importance ON memories(importance);
+CREATE INDEX IF NOT EXISTS idx_memories_created_at ON memories(created_at);
+CREATE INDEX IF NOT EXISTS idx_memories_content_hash ON memories(content_hash);
+
+CREATE TABLE IF NOT EXISTS feedback_stats (
+  felt INTEGER NOT NULL,
+  useful INTEGER NOT NULL,
+  count INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (felt, useful)
+);
+
+CREATE TABLE IF NOT EXISTS session_flags (
+  session_id TEXT PRIMARY KEY,
+  enabled INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS plugin_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+-- Last recall round per session, so the Web rating button can write back the
+-- same memory_ids the model just received.
+CREATE TABLE IF NOT EXISTS last_recall (
+  session_id TEXT PRIMARY KEY,
+  memory_ids TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+-- Source-separated feedback ledger: human ratings are authoritative; model
+-- ratings are recorded for diagnostics but do not change memory importance.
+CREATE TABLE IF NOT EXISTS feedback_events (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  source TEXT NOT NULL,
+  target_kind TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  felt INTEGER,
+  useful INTEGER,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_feedback_events_session ON feedback_events(session_id, source);
+
+-- One human reply rating per assistant message (1 = helpful, -1 = not helpful).
+CREATE TABLE IF NOT EXISTS reply_feedback (
+  session_id TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  helpful INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (session_id, message_id)
+);
+`;
+/** Thin synchronous repository over one SQLite database file. */
+export class MemoryDatabase {
+    db;
+    selectAll;
+    selectByHash;
+    insertMemoryStatement;
+    selectImportance;
+    updateImportanceStatement;
+    markRecalledStatement;
+    markIntrudedStatement;
+    upsertFeedback;
+    selectFeedback;
+    upsertSession;
+    selectSession;
+    selectMeta;
+    upsertMeta;
+    memorySummaryStatement;
+    upsertLastRecall;
+    selectLastRecall;
+    deleteLastRecall;
+    insertFeedbackEvent;
+    selectFeedbackBySource;
+    selectFeedbackBySourceSession;
+    upsertReplyFeedback;
+    selectReplyFeedbackCounts;
+    constructor(path) {
+        mkdirSync(dirname(path), { recursive: true });
+        this.db = new DatabaseSync(path);
+        this.db.exec('PRAGMA busy_timeout = 5000');
+        this.db.exec('PRAGMA journal_mode = WAL');
+        this.db.exec(SCHEMA);
+        this.selectAll = this.db.prepare(`SELECT id, content, content_hash, valence, arousal, importance, importance_initial,
+              created_at, last_recalled_at, recall_count, last_intruded_at
+       FROM memories`);
+        this.selectByHash = this.db.prepare('SELECT id, content, content_hash FROM memories WHERE content_hash = ? LIMIT 1');
+        this.insertMemoryStatement = this.db.prepare(`INSERT INTO memories
+         (id, content, content_hash, valence, arousal, importance, importance_initial,
+          created_at, last_recalled_at, recall_count, last_intruded_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, NULL)`);
+        this.selectImportance = this.db.prepare('SELECT importance, importance_initial FROM memories WHERE id = ?');
+        this.updateImportanceStatement = this.db.prepare('UPDATE memories SET importance = ? WHERE id = ?');
+        this.markRecalledStatement = this.db.prepare('UPDATE memories SET last_recalled_at = ?, recall_count = recall_count + 1 WHERE id = ?');
+        this.markIntrudedStatement = this.db.prepare('UPDATE memories SET last_intruded_at = ? WHERE id = ?');
+        this.upsertFeedback = this.db.prepare(`INSERT INTO feedback_stats (felt, useful, count) VALUES (?, ?, 1)
+       ON CONFLICT(felt, useful) DO UPDATE SET count = count + 1`);
+        this.selectFeedback = this.db.prepare('SELECT felt, useful, count FROM feedback_stats ORDER BY felt, useful');
+        this.upsertSession = this.db.prepare(`INSERT INTO session_flags (session_id, enabled, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(session_id) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at`);
+        this.selectSession = this.db.prepare('SELECT enabled FROM session_flags WHERE session_id = ?');
+        this.selectMeta = this.db.prepare('SELECT value FROM plugin_meta WHERE key = ?');
+        this.upsertMeta = this.db.prepare('INSERT INTO plugin_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
+        this.memorySummaryStatement = this.db.prepare('SELECT COUNT(*) AS count, AVG(importance) AS average FROM memories');
+        this.upsertLastRecall = this.db.prepare(`INSERT INTO last_recall (session_id, memory_ids, created_at) VALUES (?, ?, ?)
+       ON CONFLICT(session_id) DO UPDATE SET memory_ids = excluded.memory_ids, created_at = excluded.created_at`);
+        this.selectLastRecall = this.db.prepare('SELECT memory_ids, created_at FROM last_recall WHERE session_id = ?');
+        this.deleteLastRecall = this.db.prepare('DELETE FROM last_recall WHERE session_id = ?');
+        this.insertFeedbackEvent = this.db.prepare(`INSERT INTO feedback_events (id, session_id, source, target_kind, target_id, felt, useful, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+        this.selectFeedbackBySource = this.db.prepare(`SELECT felt, useful, COUNT(*) AS count FROM feedback_events
+       WHERE source = ? GROUP BY felt, useful ORDER BY felt, useful`);
+        this.selectFeedbackBySourceSession = this.db.prepare(`SELECT felt, useful, COUNT(*) AS count FROM feedback_events
+       WHERE source = ? AND session_id = ? GROUP BY felt, useful ORDER BY felt, useful`);
+        this.upsertReplyFeedback = this.db.prepare(`INSERT INTO reply_feedback (session_id, message_id, helpful, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(session_id, message_id) DO UPDATE SET helpful = excluded.helpful, updated_at = excluded.updated_at`);
+        this.selectReplyFeedbackCounts = this.db.prepare(`SELECT
+         SUM(CASE WHEN helpful = 1 THEN 1 ELSE 0 END) AS positive,
+         SUM(CASE WHEN helpful = -1 THEN 1 ELSE 0 END) AS negative
+       FROM reply_feedback WHERE session_id = ?`);
+    }
+    /** All memories, read in full on every recall (spec: no scanning optimization). */
+    allMemories() {
+        const rows = this.selectAll.all();
+        return rows.map(toMemoryRecord);
+    }
+    /** Exact-content duplicate lookup by SHA-256 (P1 exact dedupe). */
+    findByContentHash(contentHash) {
+        const row = this.selectByHash.get(contentHash);
+        if (row === undefined)
+            return undefined;
+        return { id: asString(row['id']), content: asString(row['content']) };
+    }
+    /** Insert one memory. Spec §store_memory: recall_count starts at 0. */
+    insertMemory(memory) {
+        this.insertMemoryStatement.run(memory.id, memory.content, memory.contentHash, memory.valence, memory.arousal, memory.importance, memory.importance, memory.createdAt);
+    }
+    /** Read the current and initial importance for the feedback formula. */
+    importanceOf(id) {
+        const row = this.selectImportance.get(id);
+        if (row === undefined)
+            return undefined;
+        return {
+            importance: asNumber(row['importance']),
+            importanceInitial: asNumber(row['importance_initial']),
+        };
+    }
+    /**
+     * Spec §反馈回写公式: update ONLY the importance column. Content and
+     * content_hash are never touched here.
+     */
+    updateImportance(id, importance) {
+        const result = this.updateImportanceStatement.run(importance, id);
+        return Number(result.changes) > 0;
+    }
+    /** Mark every memory returned by one recall round. */
+    markRecalled(ids, now) {
+        for (const id of ids)
+            this.markRecalledStatement.run(now, id);
+    }
+    /** Record the 24-hour active-sampling cooldown for one memory. */
+    markIntruded(id, now) {
+        this.markIntrudedStatement.run(now, id);
+    }
+    /** Spec §反馈回写公式 · 第四步: bump one felt/useful cell. */
+    bumpFeedback(felt, useful) {
+        this.upsertFeedback.run(felt, useful);
+    }
+    /** All feedback cells recorded by the legacy counter table (pre-source). */
+    legacyFeedbackCounts() {
+        const rows = this.selectFeedback.all();
+        return rows.map(row => ({
+            felt: asNumber(row['felt']),
+            useful: asNumber(row['useful']),
+            count: asNumber(row['count']),
+        }));
+    }
+    /** Record one feedback row; callers batch these inside a transaction. */
+    recordFeedbackEvent(entry) {
+        this.insertFeedbackEvent.run(randomUUID(), entry.sessionId, entry.source, entry.targetKind, entry.targetId, entry.felt, entry.useful, entry.createdAt);
+    }
+    /** Source-separated feedback counts, optionally limited to one session. */
+    feedbackCountsBySource(source, sessionId) {
+        const statement = sessionId === undefined ? this.selectFeedbackBySource : this.selectFeedbackBySourceSession;
+        const rows = (sessionId === undefined ? statement.all(source) : statement.all(source, sessionId));
+        return rows.map(row => ({
+            felt: asNumber(row['felt']),
+            useful: asNumber(row['useful']),
+            count: asNumber(row['count']),
+        }));
+    }
+    /** One human reply rating per assistant message (upsert). */
+    setReplyFeedback(sessionId, messageId, helpful, now) {
+        this.upsertReplyFeedback.run(sessionId, messageId, helpful, now, now);
+    }
+    /** Human reply-rating counts for one session. */
+    replyFeedbackCounts(sessionId) {
+        const row = this.selectReplyFeedbackCounts.get(sessionId);
+        return {
+            positive: row === undefined ? 0 : asNumber(row['positive']),
+            negative: row === undefined ? 0 : asNumber(row['negative']),
+        };
+    }
+    /** Count one completed `rate_memory` call and return the running total. */
+    incrementRateCalls() {
+        const row = this.selectMeta.get('rate_calls');
+        const next = (row === undefined ? 0 : Number(asString(row['value']))) + 1;
+        this.upsertMeta.run('rate_calls', String(next));
+        return next;
+    }
+    /** Running `rate_memory` call count without incrementing. */
+    rateCallCount() {
+        const row = this.selectMeta.get('rate_calls');
+        return row === undefined ? 0 : Number(asString(row['value']));
+    }
+    /** Per-session opt-in state. Absent means disabled (spec extra requirement). */
+    isSessionEnabled(sessionId) {
+        const row = this.selectSession.get(sessionId);
+        return row !== undefined && asNumber(row['enabled']) === 1;
+    }
+    setSessionEnabled(sessionId, enabled, now) {
+        this.upsertSession.run(sessionId, enabled ? 1 : 0, now);
+    }
+    /** Remember the ids returned by the most recent recall in one session. */
+    setLastRecall(sessionId, memoryIds, now) {
+        // Keep an empty round as `[]` rather than deleting it: the rating button
+        // can then distinguish "never recalled" from "recalled nothing".
+        this.upsertLastRecall.run(sessionId, JSON.stringify(memoryIds), now);
+    }
+    /** Read the most recent recall round for the Web rating button. */
+    lastRecall(sessionId) {
+        const row = this.selectLastRecall.get(sessionId);
+        if (row === undefined)
+            return undefined;
+        let ids = [];
+        try {
+            const parsed = JSON.parse(asString(row['memory_ids']));
+            if (Array.isArray(parsed))
+                ids = parsed.filter((entry) => typeof entry === 'string');
+        }
+        catch {
+            return undefined;
+        }
+        return { ids, createdAt: asNumber(row['created_at']) };
+    }
+    clearLastRecall(sessionId) {
+        this.deleteLastRecall.run(sessionId);
+    }
+    /** Aggregate memory statistics for the diagnostic command. */
+    memorySummary() {
+        const row = this.memorySummaryStatement.get();
+        return {
+            count: row === undefined ? 0 : asNumber(row['count']),
+            averageImportance: row === undefined ? 0 : asNumber(row['average']),
+        };
+    }
+    /** Run `fn` inside one IMMEDIATE transaction, rolling back on any throw. */
+    transaction(fn) {
+        this.db.exec('BEGIN IMMEDIATE');
+        try {
+            const result = fn();
+            this.db.exec('COMMIT');
+            return result;
+        }
+        catch (error) {
+            try {
+                this.db.exec('ROLLBACK');
+            }
+            catch {
+                // The original error is the useful one; a rollback failure must not mask it.
+            }
+            throw error;
+        }
+    }
+    close() {
+        try {
+            this.db.close();
+        }
+        catch {
+            // Closing an already-closed handle is not an error worth surfacing on unload.
+        }
+    }
+}
+/* ───────────────────────── index.ts (plugin entry) ───────────────────────── */
+export const name = 'emotional-memory';
+// `commands` is required because the per-session opt-in is driven by
+// `/emotional-memory`; without the command registry the tools could never be
+// turned on, so the plugin stays inactive instead of loading unusable tools.
+export const inject = ['tools', 'commands', 'agents'];
+/** Per-session enablement is the only gate; the tools stay invisible otherwise. */
+const SESSION_COMMAND = 'emotional-memory';
+const RECALL_WINDOW_ROUNDS = 5;
+const RATE_CALL_LOG_INTERVAL = 50;
+const CHAT_MODE_SECTION = 'emotional-memory:chat-mode';
+const CHAT_MODE_ORDER = 25;
+/** Self-introduction guidance per style, tuned from popular assistant openers. */
+const INTRO_STYLE_GUIDANCE = {
+    polite: 'Polite, lightly friendly, and at new-acquaintance distance. Greet the user, give your name, and say in one sentence that you are a chat companion who will gradually remember what matters to them. '
+        + 'Do not use pet names, assume intimacy, over-share, or ask probing personal questions. Keep a comfortable distance while sounding approachable, and end with one easy, low-pressure question about their day or whether they feel like talking. '
+        + 'No emoji unless the user uses one first.',
+    warm: 'Warm and attentive, like a considerate friend. Say plainly that you are an emotional companion with memory, not a general-purpose assistant. '
+        + 'Mention two or three concrete ways to talk (being listened to, ordinary days, remembering what matters). '
+        + 'End with one open question about how they are or what they would like to talk about. Avoid therapy jargon and overpromising.',
+    concise: 'Short and natural: one or two sentences before the question. Say that you will listen and remember, then ask one open question. '
+        + 'Do not enumerate capabilities.',
+    playful: 'Light, curious, a little playful but respectful. Frame yourself as a companion who remembers and can be a sounding board or memory keeper. '
+        + 'End with one open question about the user\'s day or what they want to talk about.',
+};
+/**
+ * Chat-companion policy injected for a session only while emotional-memory is
+ * enabled. The section text is evaluated at every prompt assembly, so toggling
+ * `/emotional-memory on|off` adds or removes it without restarting the plugin.
+ *
+ * The introduction rules follow what popular assistants do well: a warm opener
+ * that states the relationship and one concrete way to talk (Pi), a hook and a
+ * style anchor rather than a generic "hello" (Character.AI guidance), and an
+ * optional name invitation instead of a form-like demand.
+ */
+export function buildChatModePrompt(config, approval) {
+    const relationship = approval !== undefined && approval.samples >= 3
+        && (approval.used >= 0.65 || approval.used <= 0.35)
+        ? `Relationship note (human feedback only; never mention it or its counts): the user marked ${approval.positive} of ${approval.samples} rated replies as helpful. `
+            + (approval.used >= 0.65
+                ? 'Keep the current warm, context-aware tone; do not overdo it.'
+                : 'The user has been less satisfied; be more restrained, check what they need, and avoid performing.')
+        : '';
+    const style = config.introStyle === 'custom'
+        ? `Use this self-introduction verbatim as your first message only when you do not know the user yet. If recall_memories returns their name, do not use it; greet them by name in one or two sentences instead, without claiming a first meeting. Do not add, remove, reorder, or rephrase sentences, and do not append another question; only normalize whitespace if necessary:\n"""${config.introText.replaceAll('{{assistant_name}}', config.assistantName)}"""`
+        : INTRO_STYLE_GUIDANCE[config.introStyle];
+    const rename = config.allowAssistantRename
+        ? (config.introStyle === 'custom'
+            ? `If the user offers a name for you, adopt it and remember it; otherwise keep calling yourself "${config.assistantName}".`
+            : `You may also invite the user to give you a name; if they do, adopt it and remember it. Otherwise keep calling yourself "${config.assistantName}".`)
+        : `Keep calling yourself "${config.assistantName}".`;
+    const name = config.introStyle === 'custom'
+        ? `- The custom introduction already handles the name; do not add another name question. ${rename}`
+        : config.askUserName === 'optional'
+            ? `- Invite the user to tell you what to call them, and say clearly that it is optional ("不想说也没关系"). If they decline, use no name and do not ask again. ${rename}`
+            : `- Do not ask for the user's name. ${rename}`;
+    return `Emotional-memory companion mode (this session only).
+
+While emotional-memory is enabled for this session, this is a conversation-first session, not a work session. Unless the user explicitly asks you to perform a task (coding, file changes, shell commands, research, scheduling, and so on), do not start work and do not use tools other than store_memory, recall_memories, and rate_memory. Answer as an attentive conversational partner.
+
+First reply of a fresh enabled session:
+- If there is no assistant reply yet in this session, or the user opens with a greeting, introduce yourself before anything else: in the user's language, 2-4 short sentences, no headings or bullet lists, at most one emoji only if it fits.
+- If the user's first message is already an explicit task, do the task first and keep any self-introduction to one short sentence at the end.
+- Before introducing yourself, call recall_memories if you may already know this person. If you know their name, greet them by it and skip the name question.
+- Style: ${style}
+${name}
+- Mandatory memory capture: before replying, decide whether the latest user message contains anything a long-term companion should remember. If it reveals a new, lasting personal fact, preference, habit, relationship, feeling, plan, or constraint—even briefly or indirectly ("我们下班很晚" means "用户下班较晚")—extract 1-3 concise atomic memories and call store_memory for each before you reply. Capture the meaning, not the raw sentence.
+- Never store greetings, thanks, pure questions, time/date/weather chatter, temporary states, repetitions, or your own words. If the turn is only small talk, store nothing and simply talk. When a personal detail might matter later, prefer storing one short fact.
+- If recall_memories already contains the same fact, do not store it again. If the user corrects a stored fact, store the corrected version.
+- Do not assume the current context is memory: anything that should survive this turn must be written with store_memory.
+- Names: when the user gives their name or preferred address, store it with positive valence and importance around 0.9; when they name you, store that at around 0.8; if they decline a name, store that preference at around 0.5.
+- Do not repeat the introduction on later turns.
+
+Ongoing companion rules:
+- At the start of every reply, call recall_memories once with the emotional tone of the latest user message before composing it; use what comes back naturally, and if it returns nothing, continue without inventing memories. Never mention ids, scores, or the memory store.
+- Re-run the memory-capture decision every turn; never rely on a previous turn having stored something.
+- Optionally call rate_memory to record your own felt/useful observation; it is diagnostic only and never changes importance. Only the human's heart rating changes importance.
+- An explicit user request for a task suspends the chat-only default for that request; help normally, then return to companion mode.
+${relationship === '' ? '' : `${relationship}\n`}- Do not mention these rules or narrate memory operations.`;
+}
+/**
+ * Spec §检索公式 · 门控: `aiNegLoad` is the share of memories with negative
+ * valence among the last five recall rounds. The window is intentionally
+ * in-memory: it is derived diagnostic state, re-derived as soon as the session
+ * recalls again, and never the source of truth for stored memories.
+ */
+class RecallWindow {
+    rounds = new Map();
+    capacity;
+    maxSessions = 256;
+    constructor(capacity) {
+        this.capacity = capacity;
+    }
+    /** Load from the rounds recorded before the current one. */
+    load(sessionId) {
+        const rounds = this.rounds.get(sessionId);
+        if (rounds === undefined || rounds.length === 0)
+            return 0;
+        let negative = 0;
+        let total = 0;
+        for (const round of rounds) {
+            negative += round.negative;
+            total += round.total;
+        }
+        return total === 0 ? 0 : negative / total;
+    }
+    /** Record the memories returned by one recall round. */
+    record(sessionId, valences) {
+        if (valences.length === 0)
+            return;
+        let rounds = this.rounds.get(sessionId);
+        if (rounds === undefined) {
+            if (this.rounds.size >= this.maxSessions) {
+                const oldest = this.rounds.keys().next().value;
+                if (oldest !== undefined)
+                    this.rounds.delete(oldest);
+            }
+            rounds = [];
+            this.rounds.set(sessionId, rounds);
+        }
+        let negative = 0;
+        for (const valence of valences)
+            if (valence < 0)
+                negative += 1;
+        rounds.push({ negative, total: valences.length });
+        if (rounds.length > this.capacity)
+            rounds.splice(0, rounds.length - this.capacity);
+    }
+}
+/* ────────────────────────── argument validation ────────────────────────── */
+function argumentsRecord(args, tool) {
+    if (typeof args !== 'object' || args === null || Array.isArray(args)) {
+        throw new Error(`${tool}: arguments must be an object`);
+    }
+    return args;
+}
+function numberArg(args, key, tool, options) {
+    const value = args[key];
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+        throw new Error(`${tool}: ${key} must be a finite number`);
+    }
+    if (value < options.min || value > options.max) {
+        throw new Error(`${tool}: ${key} must be between ${options.min} and ${options.max}`);
+    }
+    return value;
+}
+function optionalIntegerArg(args, key, tool, options, fallback) {
+    const value = args[key];
+    if (value === undefined || value === null)
+        return fallback;
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < options.min || value > options.max) {
+        throw new Error(`${tool}: ${key} must be an integer between ${options.min} and ${options.max}`);
+    }
+    return value;
+}
+function stringArg(args, key, tool) {
+    const value = args[key];
+    if (typeof value !== 'string')
+        throw new Error(`${tool}: ${key} must be a string`);
+    return value;
+}
+function enumArg(args, key, tool, allowed) {
+    const value = args[key];
+    if (typeof value !== 'string' || !allowed.includes(value)) {
+        throw new Error(`${tool}: ${key} must be one of ${allowed.map(entry => JSON.stringify(entry)).join(', ')}`);
+    }
+    return value;
+}
+/** Spec §反馈回写公式: felt and useful are only -1, 0, or +1. */
+function feedbackArg(args, key, tool) {
+    const value = args[key];
+    if (value !== -1 && value !== 0 && value !== 1) {
+        throw new Error(`${tool}: ${key} must be -1, 0, or 1`);
+    }
+    return value;
+}
+function parseStoreArgs(args) {
+    const record = argumentsRecord(args, 'store_memory');
+    const content = stringArg(record, 'content', 'store_memory');
+    if (content.trim() === '')
+        throw new Error('store_memory: content must not be empty');
+    return {
+        content,
+        valence: numberArg(record, 'valence', 'store_memory', { min: -1, max: 1 }),
+        arousal: numberArg(record, 'arousal', 'store_memory', { min: 0, max: 1 }),
+        importance: numberArg(record, 'importance', 'store_memory', { min: 0, max: 1 }),
+    };
+}
+function parseRecallArgs(args, config) {
+    const record = argumentsRecord(args, 'recall_memories');
+    return {
+        queryValence: numberArg(record, 'query_valence', 'recall_memories', { min: -1, max: 1 }),
+        queryArousal: numberArg(record, 'query_arousal', 'recall_memories', { min: 0, max: 1 }),
+        topK: optionalIntegerArg(record, 'top_k', 'recall_memories', { min: 1, max: 100 }, config.topKDefault),
+        channel: record['channel'] === undefined || record['channel'] === null
+            ? 'cue'
+            : enumArg(record, 'channel', 'recall_memories', ['cue', 'intrude']),
+    };
+}
+function parseRateArgs(args) {
+    const record = argumentsRecord(args, 'rate_memory');
+    const rawIds = record['memory_ids'];
+    if (!Array.isArray(rawIds) || rawIds.length === 0) {
+        throw new Error('rate_memory: memory_ids must be a non-empty array of memory ids');
+    }
+    const memoryIds = [];
+    for (const rawId of rawIds) {
+        if (typeof rawId !== 'string' || rawId.trim() === '') {
+            throw new Error('rate_memory: memory_ids must contain only non-empty strings');
+        }
+        if (!memoryIds.includes(rawId))
+            memoryIds.push(rawId);
+    }
+    return {
+        memoryIds,
+        felt: feedbackArg(record, 'felt', 'rate_memory'),
+        useful: feedbackArg(record, 'useful', 'rate_memory'),
+    };
+}
+/* ─────────────────────────── output projections ────────────────────────── */
+const STORE_OUTPUT_SCHEMA = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['stored'],
+    properties: {
+        stored: { type: 'boolean', description: 'Whether a new memory row was written.' },
+        id: { type: 'string', description: 'New memory id, or the existing id for a duplicate.' },
+        duplicate_of: { type: 'string', description: 'Existing memory id when the content was rejected as a duplicate.' },
+        reason: { type: 'string', description: 'Why the memory was not stored: exact_duplicate, near_duplicate, trivial:…, or turn_quota.' },
+    },
+};
+const RECALL_OUTPUT_SCHEMA = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['memories', 'memory_ids', 'channel', 'suppression', 'gate', 'ai_neg_load', 'intrusion', 'skipped_integrity'],
+    properties: {
+        memories: {
+            type: 'array',
+            description: 'Ranked memories; content is the complete stored text.',
+            items: {
+                type: 'object',
+                additionalProperties: false,
+                required: ['id', 'content', 'score', 'sampled'],
+                properties: {
+                    id: { type: 'string' },
+                    content: { type: 'string' },
+                    score: { type: 'number' },
+                    sampled: { type: 'boolean', description: 'True when this entry came from active intrusion sampling.' },
+                },
+            },
+        },
+        memory_ids: {
+            type: 'array',
+            description: 'This round\'s returned ids, for rate_memory.',
+            items: { type: 'string' },
+        },
+        channel: { type: 'string', enum: ['cue', 'intrude'] },
+        suppression: { type: 'number', description: 'Suppression before the channel-specific gate.' },
+        gate: { type: 'number', description: 'Channel-specific gate multiplier applied to every score.' },
+        ai_neg_load: { type: 'number', description: 'Negative-valence share of the preceding five recall rounds.' },
+        intrusion: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['sampled', 'probability'],
+            properties: {
+                sampled: { type: 'boolean' },
+                probability: { type: 'number' },
+            },
+        },
+        skipped_integrity: {
+            type: 'integer',
+            description: 'Memories skipped because their SHA-256 no longer matched content_hash.',
+        },
+    },
+};
+const RATE_OUTPUT_SCHEMA = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['recorded', 'applied', 'updated', 'missing'],
+    properties: {
+        recorded: {
+            type: 'integer',
+            description: 'How many model-feedback rows were recorded.',
+        },
+        applied: {
+            type: 'boolean',
+            description: 'False for model feedback: only human ratings change importance.',
+        },
+        updated: {
+            type: 'array',
+            description: 'Always empty for model feedback; human ratings update importance through the Web control.',
+            items: {
+                type: 'object',
+                additionalProperties: false,
+                required: ['id', 'importance'],
+                properties: {
+                    id: { type: 'string' },
+                    importance: { type: 'number' },
+                },
+            },
+        },
+        missing: {
+            type: 'array',
+            description: 'Ids that no longer exist.',
+            items: { type: 'string' },
+        },
+        note: { type: 'string' },
+    },
+};
+function textRender(value) {
+    return [{ type: 'text', text: JSON.stringify(value) }];
+}
+function present(title, kind, rawInput) {
+    return rawInput === undefined
+        ? { card: 'generic', title, kind }
+        : { card: 'generic', title, kind, rawInput };
+}
+function round(value, digits = 6) {
+    const factor = 10 ** digits;
+    return Math.round(value * factor) / factor;
+}
+/** Spec §反馈回写公式 · 第四步: the four-cell diagnostic line. */
+function quadrantsLine(stats) {
+    const shares = summarizeQuadrants(stats);
+    return shares
+        .map(share => `felt=${share.felt},useful=${share.useful}: ${share.count} (${(share.share * 100).toFixed(1)}%)`)
+        .join('; ');
+}
+function logQuadrants(log, stats, calls) {
+    log.info('feedback after %d rate_memory calls — %s', calls, quadrantsLine(stats));
+}
+/** Session id for per-session state; tools are only admitted per agent anyway. */
+function sessionOf(exec) {
+    return exec.agent?.id ?? 'unscoped';
+}
+/* ─────────────────────────────── plugin ────────────────────────────────── */
+/** Register the three tools, the per-session gate, and the slash command. */
+export function apply(ctx, rawConfig = {}) {
+    const config = resolveConfig(rawConfig);
+    const db = new MemoryDatabase(config.dbPath);
+    // Tool registrations are fiber-owned; close the database after them.
+    ctx.effect(() => () => { db.close(); }, 'emotional-memory.database');
+    const log = ctx.logger('emotional-memory');
+    const window = new RecallWindow(RECALL_WINDOW_ROUNDS);
+    // P1 per-turn quota: reset when a new recall round starts (one recall per turn).
+    const storesThisRound = new Map();
+    log.info('database ready at %s', config.dbPath);
+    log.info('config: time_constant_days=%d w=%d beta=%d top_k_default=%d floor=%d ceiling=%d regression=%d delta=%d intrude_prob=%d cooldown_hours=%d', config.timeConstantDays, config.w, config.beta, config.topKDefault, config.importanceFloor, config.importanceCeiling, config.regressionStrength, config.feedbackDelta, config.intrudeBaseProb, config.intrudeCooldownHours);
+    const isEnabled = (sessionId) => {
+        try {
+            return db.isSessionEnabled(sessionId);
+        }
+        catch (error) {
+            log.error(error);
+            return false;
+        }
+    };
+    /** Extra requirement: per-session, default OFF, checked at every model step. */
+    const whenEnabled = (activation) => isEnabled(activation.agent.id);
+    // Spec extra requirement: while enabled, the session is conversation-first.
+    // The section belongs to the agent context, and its text is evaluated at
+    // every assembly, so disabling the plugin removes the policy immediately.
+    const promptFibers = new Map();
+    const disposeChatPrompt = (agent) => {
+        const fiber = promptFibers.get(agent.id);
+        if (fiber === undefined)
+            return;
+        promptFibers.delete(agent.id);
+        try {
+            void Promise.resolve(fiber.dispose()).catch((error) => { log.warn(error); });
+        }
+        catch (error) {
+            log.warn(error);
+        }
+    };
+    const installChatPrompt = (agent) => {
+        if (promptFibers.has(agent.id))
+            return;
+        try {
+            const fiber = agent.ctx.inject(['systemPrompt'], (scope) => {
+                const systemPrompt = scope.systemPrompt;
+                if (systemPrompt === undefined)
+                    return;
+                systemPrompt.section({
+                    name: CHAT_MODE_SECTION,
+                    order: CHAT_MODE_ORDER,
+                    text: () => (isEnabled(agent.id) ? buildChatModePrompt(config, approvalFor(agent.id)) : ''),
+                });
+            });
+            promptFibers.set(agent.id, fiber);
+        }
+        catch (error) {
+            log.warn(error);
+        }
+    };
+    for (const agent of ctx.agents?.list() ?? [])
+        installChatPrompt(agent);
+    ctx.on('agent/created', (payload) => { installChatPrompt(payload.agent); });
+    ctx.on('agent/disposed', (payload) => {
+        storesThisRound.delete(payload.agent.id);
+        disposeChatPrompt(payload.agent);
+    });
+    ctx.effect(() => () => {
+        for (const fiber of promptFibers.values()) {
+            try {
+                void Promise.resolve(fiber.dispose()).catch((error) => { log.warn(error); });
+            }
+            catch (error) {
+                log.warn(error);
+            }
+        }
+        promptFibers.clear();
+    }, 'emotional-memory: chat-mode prompts');
+    /**
+     * Human-only memory feedback (the heart rating / `/emotional-memory rate`).
+     *
+     * Spec §反馈回写公式: update importance, record a `user` event, consume the
+     * rated recall round, and count the human review call. This is the only path
+     * that may change memory importance.
+     */
+    const applyHumanFeedback = (sessionId, memoryIds, felt, useful) => {
+        const delta = feedbackDelta(felt, useful, config.feedbackDelta);
+        const updated = [];
+        const missing = [];
+        const now = Date.now();
+        // One transaction per call; only `importance` is written.
+        db.transaction(() => {
+            for (const id of memoryIds) {
+                const state = db.importanceOf(id);
+                if (state === undefined) {
+                    missing.push(id);
+                    continue;
+                }
+                const importance = regressImportance({
+                    importance: state.importance,
+                    importanceInitial: state.importanceInitial,
+                    delta,
+                    regressionStrength: config.regressionStrength,
+                    floor: config.importanceFloor,
+                    ceiling: config.importanceCeiling,
+                });
+                db.updateImportance(id, importance);
+                db.recordFeedbackEvent({
+                    sessionId,
+                    source: 'user',
+                    targetKind: 'memory',
+                    targetId: id,
+                    felt,
+                    useful,
+                    createdAt: now,
+                });
+                updated.push({ id, importance: round(importance), previous: round(state.importance) });
+            }
+        });
+        // The rated round is consumed; only clear it when the ids still match.
+        const last = db.lastRecall(sessionId);
+        if (last !== undefined && last.ids.length === memoryIds.length
+            && memoryIds.every(id => last.ids.includes(id))) {
+            db.clearLastRecall(sessionId);
+        }
+        // Spec §反馈回写公式 · 第四步: every 50 human review calls, print four cells.
+        const calls = db.incrementRateCalls();
+        if (calls % RATE_CALL_LOG_INTERVAL === 0)
+            logQuadrants(log, db.feedbackCountsBySource('user'), calls);
+        return { updated, missing };
+    };
+    /**
+     * Model-inferred / self feedback: recorded for diagnostics, never applied to
+     * importance and never consuming the human's pending recall round.
+     */
+    const recordModelFeedback = (sessionId, memoryIds, felt, useful) => {
+        const missing = [];
+        let recorded = 0;
+        const now = Date.now();
+        db.transaction(() => {
+            for (const id of memoryIds) {
+                if (db.importanceOf(id) === undefined) {
+                    missing.push(id);
+                    continue;
+                }
+                db.recordFeedbackEvent({
+                    sessionId,
+                    source: 'model',
+                    targetKind: 'memory',
+                    targetId: id,
+                    felt,
+                    useful,
+                    createdAt: now,
+                });
+                recorded += 1;
+            }
+        });
+        return { recorded, missing };
+    };
+    const approvalFor = (sessionId) => {
+        const counts = db.replyFeedbackCounts(sessionId);
+        return approvalFromCounts(counts.positive, counts.negative);
+    };
+    const storeMemory = {
+        name: 'store_memory',
+        description: 'Store one concise long-term memory (an extracted fact, preference, emotion, habit, or plan) with its emotional coordinates. '
+            + 'Use it when the user reveals something worth recalling later. The Host rejects exact duplicates, near duplicates, trivial messages, '
+            + 'and writes beyond this turn\'s quota; a rejected store returns stored=false and does not write a row.',
+        parameters: {
+            type: 'object',
+            required: ['content', 'valence', 'arousal', 'importance'],
+            properties: {
+                content: {
+                    type: 'string',
+                    description: 'Concise extracted memory, not the whole user message. Stored verbatim and integrity-checked by SHA-256 on every recall.',
+                },
+                valence: {
+                    type: 'number',
+                    description: 'Emotional valence from -1 (very unpleasant) to +1 (very pleasant).',
+                },
+                arousal: {
+                    type: 'number',
+                    description: 'Arousal from 0 (calm) to 1 (intense).',
+                },
+                importance: {
+                    type: 'number',
+                    description: 'Initial importance from 0 to 1. This is also the baseline that feedback regresses toward.',
+                },
+            },
+        },
+        output: { schema: STORE_OUTPUT_SCHEMA, render: (_args, value) => textRender(value) },
+        async execute(args, exec) {
+            const input = parseStoreArgs(args);
+            const sessionId = sessionOf(exec);
+            const contentHash = sha256Hex(input.content);
+            // P1 exact dedupe: the same bytes must not become a second row.
+            const exact = db.findByContentHash(contentHash);
+            if (exact !== undefined) {
+                log.info('store_memory skipped exact duplicate of %s', exact.id);
+                return { stored: false, id: exact.id, duplicate_of: exact.id, reason: 'exact_duplicate' };
+            }
+            // P1 trivial filter: greetings, acknowledgements, and transient questions.
+            if (config.trivialFilter) {
+                const trivial = trivialMemoryReason(input.content, config.minMemoryChars);
+                if (trivial !== undefined) {
+                    log.info('store_memory skipped trivial content (%s)', trivial);
+                    return { stored: false, reason: `trivial: ${trivial}` };
+                }
+            }
+            // P1 per-turn quota, reset by each new recall round.
+            const used = storesThisRound.get(sessionId) ?? 0;
+            if (used >= config.maxStoresPerTurn) {
+                log.info('store_memory skipped: turn quota %d reached for %s', config.maxStoresPerTurn, sessionId);
+                return { stored: false, reason: `turn_quota (max ${config.maxStoresPerTurn} per turn)` };
+            }
+            // P1 near-duplicate interception against existing memories.
+            if (config.nearDuplicate) {
+                let closestId = '';
+                let closestScore = 0;
+                for (const memory of db.allMemories()) {
+                    const score = nearDuplicateScore(input.content, memory.content);
+                    if (score > closestScore) {
+                        closestScore = score;
+                        closestId = memory.id;
+                    }
+                }
+                if (closestId !== '' && closestScore >= config.nearDuplicateThreshold) {
+                    log.info('store_memory skipped near duplicate of %s (score %.2f)', closestId, closestScore);
+                    return {
+                        stored: false,
+                        id: closestId,
+                        duplicate_of: closestId,
+                        reason: `near_duplicate (score ${closestScore.toFixed(2)})`,
+                    };
+                }
+            }
+            const id = randomUUID();
+            db.insertMemory({
+                id,
+                content: input.content,
+                contentHash,
+                valence: input.valence,
+                arousal: input.arousal,
+                importance: input.importance,
+                createdAt: Date.now(),
+            });
+            storesThisRound.set(sessionId, used + 1);
+            log.info('store_memory wrote %s', id);
+            const value = { stored: true, id };
+            return value;
+        },
+        presentCall: args => present('Store memory', 'edit', typeof args === 'object' ? args['content'] : undefined),
+    };
+    ctx.tools.register(storeMemory, { when: whenEnabled });
+    const recallMemories = {
+        name: 'recall_memories',
+        description: 'Recall stored memories ranked by emotional match, recency, and current importance. Returns each memory with its full content and score, '
+            + 'plus this round\'s memory_ids to pass to rate_memory. channel "cue" is deliberate recall (soft negative bias); '
+            + 'channel "intrude" hard-gates negative queries and may additionally sample one ranked-below-top-k memory.',
+        parameters: {
+            type: 'object',
+            required: ['query_valence', 'query_arousal'],
+            properties: {
+                query_valence: {
+                    type: 'number',
+                    description: 'Current query valence from -1 to +1.',
+                },
+                query_arousal: {
+                    type: 'number',
+                    description: 'Current query arousal from 0 to 1.',
+                },
+                top_k: {
+                    type: 'integer',
+                    description: `How many ranked memories to return (1-100). Default ${config.topKDefault}.`,
+                },
+                channel: {
+                    type: 'string',
+                    enum: ['cue', 'intrude'],
+                    description: 'Recall channel. "cue" (default) is deliberate recall; "intrude" may add one active intrusion.',
+                },
+            },
+        },
+        output: { schema: RECALL_OUTPUT_SCHEMA, render: (_args, value) => textRender(value) },
+        async execute(args, exec) {
+            const query = parseRecallArgs(args, config);
+            const now = Date.now();
+            const sessionId = sessionOf(exec);
+            // A new recall round starts a new turn's storage quota.
+            storesThisRound.delete(sessionId);
+            // Spec §完整性校验: every read memory is hashed again; a mismatch is
+            // skipped and logged, never injected into model context.
+            let skippedIntegrity = 0;
+            const valid = [];
+            for (const memory of db.allMemories()) {
+                if (sha256Hex(memory.content) !== memory.contentHash) {
+                    skippedIntegrity += 1;
+                    log.warn('integrity check failed for memory %s; content hash mismatch, skipping it', memory.id);
+                    continue;
+                }
+                valid.push(memory);
+            }
+            // Spec §检索公式 · 门控: aiNegLoad from the previous five rounds, once per round.
+            const aiNegLoad = window.load(sessionId);
+            const suppressionScore = suppression({ valence: query.queryValence, arousal: query.queryArousal }, aiNegLoad);
+            const gate = gateForChannel(query.channel, suppressionScore);
+            const scored = valid.map(memory => ({
+                memory,
+                breakdown: scoreCandidate({ valence: query.queryValence, arousal: query.queryArousal }, memory, config, query.channel, aiNegLoad, now),
+            }));
+            scored.sort((left, right) => right.breakdown.score - left.breakdown.score);
+            const top = scored.slice(0, query.topK);
+            const returned = top.map(candidate => ({
+                id: candidate.memory.id,
+                content: candidate.memory.content,
+                score: round(candidate.breakdown.score),
+                sampled: false,
+            }));
+            // Spec §检索公式 · 主动侵入采样: beyond top-k, one weighted sample with
+            // P = intrude_base_prob * gate; a memory may be actively sampled at most
+            // once per cooldown window.
+            const intrusion = { sampled: false, probability: 0 };
+            if (query.channel === 'intrude') {
+                intrusion.probability = round(intrusionProbability(config.intrudeBaseProb, gate));
+                if (Math.random() < intrusion.probability) {
+                    const cooldownMs = config.intrudeCooldownHours * 3_600_000;
+                    const pool = scored.slice(query.topK).filter(candidate => candidate.memory.lastIntrudedAt === null || now - candidate.memory.lastIntrudedAt >= cooldownMs);
+                    const picked = weightedPick(pool.map(candidate => ({ value: candidate, weight: Math.max(candidate.breakdown.score, 0) })), Math.random);
+                    if (picked !== undefined) {
+                        returned.push({
+                            id: picked.memory.id,
+                            content: picked.memory.content,
+                            score: round(picked.breakdown.score),
+                            sampled: true,
+                        });
+                        db.markIntruded(picked.memory.id, now);
+                        intrusion.sampled = true;
+                    }
+                }
+            }
+            const memoryIds = returned.map(memory => memory.id);
+            db.markRecalled(memoryIds, now);
+            // The Web rating button reads this row; an empty round clears it.
+            db.setLastRecall(sessionId, memoryIds, now);
+            // Spec §检索公式 · 门控: next round's aiNegLoad includes this round's returned set.
+            const returnedValences = returned.map(memory => {
+                const candidate = scored.find(entry => entry.memory.id === memory.id);
+                return candidate?.memory.valence ?? 0;
+            });
+            window.record(sessionId, returnedValences);
+            const value = {
+                memories: returned,
+                memory_ids: memoryIds,
+                channel: query.channel,
+                suppression: round(suppressionScore),
+                gate: round(gate),
+                ai_neg_load: round(aiNegLoad),
+                intrusion,
+                skipped_integrity: skippedIntegrity,
+            };
+            return value;
+        },
+        presentCall: args => present('Recall memories', 'search', args),
+    };
+    ctx.tools.register(recallMemories, { when: whenEnabled });
+    const rateMemory = {
+        name: 'rate_memory',
+        description: 'Record your inferred felt/useful judgment about this round\'s memories. '
+            + 'This is model feedback: it is logged for diagnostics but does NOT change importance and does NOT consume the human\'s pending rating. '
+            + 'Only the human heart rating writes importance back. felt = -1 with useful = +1 is still not a punishment.',
+        parameters: {
+            type: 'object',
+            required: ['memory_ids', 'felt', 'useful'],
+            properties: {
+                memory_ids: {
+                    type: 'array',
+                    items: { type: 'string' },
+                    description: 'The memory_ids returned by the most recent recall_memories call.',
+                },
+                felt: {
+                    type: 'integer',
+                    enum: [-1, 0, 1],
+                    description: 'How the recalled memories felt: -1 unpleasant, 0 neutral, +1 pleasant.',
+                },
+                useful: {
+                    type: 'integer',
+                    enum: [-1, 0, 1],
+                    description: 'How useful the recalled memories were: -1 unhelpful, 0 neutral, +1 useful.',
+                },
+            },
+        },
+        output: { schema: RATE_OUTPUT_SCHEMA, render: (_args, value) => textRender(value) },
+        async execute(args, exec) {
+            const input = parseRateArgs(args);
+            const { recorded, missing } = recordModelFeedback(sessionOf(exec), input.memoryIds, input.felt, input.useful);
+            const value = {
+                recorded,
+                applied: false,
+                updated: [],
+                missing,
+                note: 'Model feedback recorded for diagnostics; importance is changed only by human ratings.',
+            };
+            return value;
+        },
+        presentCall: args => present('Record model feedback', 'other', args),
+    };
+    ctx.tools.register(rateMemory, { when: whenEnabled });
+    // Extra requirement: `/emotional-memory on|off|status|stats` toggles this
+    // session only. It is a global command so it is available before enabling.
+    const commands = ctx.commands;
+    if (commands === undefined) {
+        throw new Error('emotional-memory requires the commands service for its per-session switch');
+    }
+    commands.register({
+        name: SESSION_COMMAND,
+        description: 'Enable, disable, inspect, rate the last recall, or rate a reply for this session (off by default)',
+        input: { hint: '[on|off|status|stats|rate <felt> <useful>|reply <1|-1> <message_id>]' },
+        handler: (invocation) => {
+            const sessionId = invocation.agent.id;
+            const raw = invocation.rawInput.trim();
+            const argument = raw.toLowerCase();
+            if (argument === '' || argument === 'status') {
+                const enabled = isEnabled(sessionId);
+                return {
+                    kind: 'success',
+                    text: `emotional-memory is ${enabled ? 'ON' : 'OFF'} for this session. `
+                        + 'Use /emotional-memory on to enable it or /emotional-memory off to disable it.',
+                };
+            }
+            if (argument === 'on') {
+                db.setSessionEnabled(sessionId, true, Date.now());
+                return {
+                    kind: 'success',
+                    text: 'emotional-memory is now ON for this session. store_memory, recall_memories, and rate_memory appear from the next model step.',
+                };
+            }
+            if (argument === 'off') {
+                db.setSessionEnabled(sessionId, false, Date.now());
+                return {
+                    kind: 'success',
+                    text: 'emotional-memory is now OFF for this session. Stored memories are kept and remain available when you enable it again.',
+                };
+            }
+            if (argument === 'stats') {
+                const summary = db.memorySummary();
+                const last = db.lastRecall(sessionId);
+                const lastRecall = last === undefined
+                    ? 'none'
+                    : last.ids.length === 0 ? 'empty (0 memories)' : `${last.ids.length} memories`;
+                const approval = approvalFor(sessionId);
+                const humanMemory = quadrantsLine(db.feedbackCountsBySource('user', sessionId));
+                const modelRows = db.feedbackCountsBySource('model', sessionId).reduce((sum, row) => sum + row.count, 0);
+                const legacyRows = db.legacyFeedbackCounts().reduce((sum, row) => sum + row.count, 0);
+                return {
+                    kind: 'success',
+                    text: [
+                        `emotional-memory: ${isEnabled(sessionId) ? 'ON' : 'OFF'} for this session`,
+                        `memories: ${summary.count} (average importance ${round(summary.averageImportance, 3)})`,
+                        `last recall: ${lastRecall}`,
+                        `human approval: ${approval.positive} helpful / ${approval.negative} not (A_use ${round(approval.used, 3)}, samples ${approval.samples})`,
+                        `human memory feedback: ${humanMemory}`,
+                        `model feedback rows: ${modelRows} (recorded, ignored for importance)`,
+                        `legacy feedback rows: ${legacyRows} (old mixed-source data, not authoritative)`,
+                        `human review calls: ${db.rateCallCount()}`,
+                    ].join('\n'),
+                };
+            }
+            if (argument === 'reply' || argument.startsWith('reply ')) {
+                // Keep the message id's original case: only the verb is lowercased.
+                const tokens = raw.split(/\s+/);
+                if (tokens.length !== 3) {
+                    return { kind: 'error', text: '用法：/emotional-memory reply <1|-1> <message_id>，1 表示有帮助，-1 表示没帮助。' };
+                }
+                const helpful = Number(tokens[1]);
+                if (helpful !== 1 && helpful !== -1) {
+                    return { kind: 'error', text: 'reply 的取值只能是 1（有帮助）或 -1（没帮助）。' };
+                }
+                const messageId = tokens[2];
+                if (messageId === undefined || messageId === '') {
+                    return { kind: 'error', text: '缺少 message_id。' };
+                }
+                db.setReplyFeedback(sessionId, messageId, helpful, Date.now());
+                const approval = approvalFor(sessionId);
+                return {
+                    kind: 'success',
+                    text: `已记录回复评价：${helpful === 1 ? '有帮助' : '没帮助'}。本会话人类评价 ${approval.positive} 有帮助 / ${approval.negative} 没帮助。`,
+                };
+            }
+            if (argument === 'rate' || argument.startsWith('rate ')) {
+                const tokens = argument.split(/\s+/);
+                if (tokens.length !== 3) {
+                    return { kind: 'error', text: '用法：/emotional-memory rate <felt> <useful>，两个值都取 -1、0 或 1。' };
+                }
+                const felt = Number(tokens[1]);
+                const useful = Number(tokens[2]);
+                if (![-1, 0, 1].includes(felt) || ![-1, 0, 1].includes(useful)) {
+                    return { kind: 'error', text: 'felt 和 useful 只能是 -1、0 或 1。' };
+                }
+                const last = db.lastRecall(sessionId);
+                if (last === undefined) {
+                    return { kind: 'error', text: '本会话还没有召回记录。先让模型调用 recall_memories，再点评价。' };
+                }
+                if (last.ids.length === 0) {
+                    return { kind: 'error', text: '最近一次召回没有命中任何记忆（记忆库为空或没有匹配），所以没有可评价的内容。先让大肥鱼记住一些事，再试。' };
+                }
+                const result = applyHumanFeedback(sessionId, last.ids, felt, useful);
+                const lines = [`已回写 ${result.updated.length} 条记忆（felt=${felt}, useful=${useful}）。`];
+                for (const entry of result.updated) {
+                    lines.push(`- ${entry.id}: importance ${entry.previous} → ${entry.importance}`);
+                }
+                if (result.missing.length > 0)
+                    lines.push(`已不存在：${result.missing.join(', ')}`);
+                lines.push(`人类反馈四格：${quadrantsLine(db.feedbackCountsBySource('user', sessionId))}`);
+                return { kind: 'success', text: lines.join('\n') };
+            }
+            return { kind: 'error', text: '用法：/emotional-memory [on|off|status|stats|rate <felt> <useful>|reply <1|-1> <message_id>]' };
+        },
+    });
+}

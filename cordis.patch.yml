@@ -1,0 +1,58 @@
+# emotional-memory bundle patch.
+#
+# One row inserts the Host plugin. `config` carries the tunable constants from
+# the specification; the values below are the first-version defaults, so a user
+# can change one and keep the rest. A profile-level patch that overrides this
+# row replaces the whole `config` object (Loader semantics), so restate every
+# key you keep.
+- insert:
+    - id: emotional-memory
+      name: emotional-memory
+      config:
+        # Recency decay constant in days (spec: time_constant_days).
+        time_constant_days: 30
+        # Weight of effective importance inside the softmax (spec: w).
+        w: 1.0
+        # Softplus sharpness (spec: beta).
+        beta: 3.0
+        # top_k used when recall_memories omits it (spec: top_k_default).
+        top_k_default: 5
+        # Importance clamp and effImp floor (spec: importance_floor).
+        importance_floor: 0.05
+        # Importance clamp ceiling (spec: importance_ceiling).
+        importance_ceiling: 1.0
+        # Regression toward importance_initial per feedback (spec: regression_strength).
+        regression_strength: 0.01
+        # Magnitude of one same-sign feedback step (spec: feedback_delta).
+        feedback_delta: 0.05
+        # Base active-intrusion probability (spec: intrude_base_prob).
+        intrude_base_prob: 0.2
+        # Per-memory active-sampling cooldown (spec: intrude_cooldown_hours).
+        intrude_cooldown_hours: 24
+
+        # P1 storage guards.
+        # Maximum new memories one assistant turn may write (per recall round).
+        max_stores_per_turn: 3
+        # Reject greetings, acknowledgements, and transient time/weather questions.
+        trivial_filter: true
+        # Minimum normalized characters for a stored memory.
+        min_memory_chars: 4
+        # Reject content nearly identical to an existing memory.
+        near_duplicate: true
+        # Character-bigram similarity threshold in [0.5, 1]; higher = stricter.
+        near_duplicate_threshold: 0.85
+        # Optional: absolute SQLite path, or a name relative to
+        # $DSH_HOME/emotional-memory/. Omit to use emotional-memory.db there.
+        # db_path: C:\\Users\\me\\.dsh\\emotional-memory\\emotional-memory.db
+
+        # Companion self-introduction (used only while a session is enabled).
+        # Assistant name the user may replace; the intro asks for the user's
+        # name optionally and lets the user name the assistant in return.
+        assistant_name: 大肥鱼
+        # Custom fixed introduction for the first meeting.
+        intro_style: custom
+        intro_text: "你好，我是大肥鱼。初次见面，很高兴认识你。这是我们第一次聊天，我还不知道该怎么称呼你，如果愿意的话，想聊点什么都可以~"
+        # Invite the user's name? optional | never
+        ask_user_name: optional
+        # Let the user give the assistant a name in return.
+        allow_assistant_rename: true

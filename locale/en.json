@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Emotional memory",
+    "description": "SQLite-backed long-term memory ranked by emotional match, recency, and importance, with felt/useful feedback rewriting importance. Enabled per session with /emotional-memory on; an enabled session becomes conversation-first, proactively learns the user's name, and only does task work when explicitly asked. Adds store_memory, recall_memories, and rate_memory. Model-inferred feedback is recorded only; human heart ratings alone change memory importance, and a reply-level helpful/not-helpful action adjusts later tone. All data stays in a local SQLite file; no semantic or vector retrieval in this version."
+  }
+}
