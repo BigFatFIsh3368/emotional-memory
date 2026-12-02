@@ -3,6 +3,22 @@
   "version": "0.1.0",
   "private": true,
   "description": "SQLite-backed long-term memory with emotional recall scoring and felt/useful feedback, enabled per session.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BigFatFIsh3368/emotional-memory.git"
+  },
+  "homepage": "https://github.com/BigFatFIsh3368/emotional-memory#readme",
+  "bugs": {
+    "url": "https://github.com/BigFatFIsh3368/emotional-memory/issues"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "memory",
+    "sqlite",
+    "companion"
+  ],
   "type": "module",
   "exports": {
     ".": "./dist/index.js",

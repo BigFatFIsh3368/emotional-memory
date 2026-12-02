@@ -1,5 +1,8 @@
 node_modules/
 .pnpm-store/
+.npm-cache/
+.release/
+*.tgz
 pnpm-debug.log*
 *.log
 .DS_Store

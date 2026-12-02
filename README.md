@@ -18,6 +18,24 @@
 
 ## 安装
 
+### 从 GitHub 安装（推荐）
+
+```powershell
+dsh plugin --profile desktop add github:BigFatFIsh3368/emotional-memory
+```
+
+也可以在 Web GUI 中打开 **Plugins** → **Add plugin**，填入：
+
+```text
+https://github.com/BigFatFIsh3368/emotional-memory
+```
+
+### 从 Release 的 `.tgz` 安装
+
+每个 Release 附带打包好的 `emotional-memory-0.1.0.tgz`，可直接把文件路径或 release 资源 URL 交给 `dsh plugin add`；适合没有 Git 或只想固定版本的机器。
+
+### 从本地目录安装
+
 在包含本目录的父目录执行（把路径换成实际绝对路径也可以）：
 
 ```powershell
@@ -26,7 +44,7 @@ dsh plugin add ./emotional-memory
 
 也可以在 Web GUI 中打开 **Plugins** → **Add plugin**，选择本地目录 `emotional-memory`。
 
-本包通过 `package.json` 的 `dsh.bundle` 声明 `cordis.patch.yml`，安装后由该 patch 插入一行 Host 插件；`dist/` 已随包提供，安装时**不需要**构建。本地目录安装是链接方式：修改源码后需要重新 `pnpm run build`，并重载插件/重启 DSH。
+本包通过 `package.json` 的 `dsh.bundle` 声明 `cordis.patch.yml`，安装后由该 patch 插入一行 Host 插件；`dist/` 已随包提供，安装时**不需要**构建。本地目录安装是链接方式：修改源码后需要重新 `pnpm run build`，并重载插件/重启 DSH。GitHub / tarball 安装拿到的是发布时的固定版本。
 
 ## 按会话启用（默认关闭）
 
