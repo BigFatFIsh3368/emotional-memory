@@ -292,6 +292,11 @@ test('companion-mode prompt applies only while the session is enabled', () => {
 
     runCommand(harness, 'session-chat', 'on')
     assert.match(section.text(), /conversation-first session/)
+    assert.match(section.text(), /像微信聊天/)
+    assert.match(section.text(), /最近 5–10 条用户消息/)
+    assert.match(section.text(), /不突然打比方/)
+    assert.match(section.text(), /不表达针对用户的负面情绪/)
+    assert.match(section.text(), /主人\/宝\/亲爱的/)
     assert.match(section.text(), /这是我们第一次聊天/)
     assert.match(section.text(), /如果愿意的话，想聊点什么都可以~/)
     assert.match(section.text(), /Use this self-introduction verbatim/)

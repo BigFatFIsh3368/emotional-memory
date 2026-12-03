@@ -1,6 +1,6 @@
 {
   "name": "emotional-memory",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "SQLite-backed long-term memory with emotional recall scoring and felt/useful feedback, enabled per session.",
   "repository": {
